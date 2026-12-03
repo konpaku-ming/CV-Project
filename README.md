@@ -6,7 +6,7 @@
 
 - Linux、macOS 或 Windows
 - Python 3.10–3.12
-- 可以打开 pygame 图形窗口的桌面会话
+- 交互模式需要可以打开 pygame 图形窗口的桌面会话；服务器可使用下文的无窗口入口
 - 运行官方 RHP 预测器时需要仓库中提供的模型检查点
 
 依赖清单位于 [`requirement_list.txt`](requirement_list.txt)。默认安装 CPU 版 PyTorch，不要求 CUDA。
@@ -17,8 +17,8 @@
 git clone https://github.com/konpaku-ming/CV-Project.git
 cd CV-Project
 
-python3 -m venv .venv-pusht
-source .venv-pusht/bin/activate       # Windows PowerShell 使用 .venv-pusht\Scripts\Activate.ps1
+python3 -m venv .venv
+source .venv/bin/activate       # Windows PowerShell 使用 .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirement_list.txt
 ```
@@ -57,6 +57,74 @@ python pusht_rhp_visualize.py \
 ```
 
 程序启动后会打开 PushT 窗口。鼠标控制推杆的位置，物体是场景中的 T 形块，目标区域由环境显示。
+
+## 浏览器交互（无桌面的服务器）
+
+如果通过 SSH 使用服务器，可以在浏览器中交互操作同一个 PushT 环境、RHP 模型和推动执行器，无需图形桌面或新增依赖。
+
+```bash
+source .venv/bin/activate
+python pusht_rhp_web.py --backend rhp --port 8873
+```
+
+服务启动后，在同一台机器的浏览器打开 `http://127.0.0.1:8873`。如果浏览器位于自己的电脑，在连接该服务器时增加端口转发：
+
+```bash
+ssh -L 8873:127.0.0.1:8873 <你的服务器 SSH 地址>
+```
+
+然后在自己电脑的浏览器打开 `http://127.0.0.1:8873`。服务只监听服务器的本机地址。保留原有跳板机、SSH 端口等连接参数即可。
+
+- 在画布内移动鼠标，圆形小球会跟随；离开画布后停止更新鼠标目标。
+- 按 `P` 或点击“预测”，查看接触点、推动方向与参考 flow；再按 `E` 执行一次推动。
+- 按 `A` 自动重规划并推动，最多执行 `--max-replans` 次（默认 30）。
+- 按 `Esc` 停止算法并返回手动操作；随后移动鼠标即可接管小球。
+- 按 `R` 重置到相同 seed 的初态；按 `S` 保存轨迹到 `runs/web-episode.npz`。算法执行期间这两个操作会在当前推动结束后处理。
+
+网页按钮与键盘操作对应。算法运行时暂停鼠标接管，执行结束后需要再次移动鼠标才会恢复随动。终端按 `Ctrl+C` 关闭服务。
+
+## 服务器无窗口运行
+
+在没有 `DISPLAY` 的 Linux 服务器上，使用下面的入口自动预测、接近、推动和重新规划。它复用交互入口的执行器，通过 SDL dummy 驱动绘制并录制，不需要 X11 或额外的图形桌面。
+
+```bash
+source .venv/bin/activate
+python pusht_rhp_headless.py --backend rhp --seed 0 --replans 3
+```
+
+不加载模型的几何基线也可以用相同入口检查。
+
+```bash
+python pusht_rhp_headless.py --backend geometry --seed 0 --replans 1
+```
+
+默认每次在 `runs/` 下创建独立目录，并在终端打印路径。可用 `--output-dir runs/my-run` 指定目录；已有运行产物的目录不会被覆盖。每次运行保存：
+
+- `rollout.mp4`：参考 flow、预测接触、推杆路径和真实接触的录屏。
+- `initial.png` / `final.png`：初态与末态截图。
+- `episode.npz`：`states`、`actions`、`contacts`，其中 contacts 的每行是 `[step, x, y, nx, ny, impulse_x, impulse_y, distance]`。
+- `summary.json`：步数、接触事件数量、位姿、覆盖率和每次推动的接触确认结果。
+
+运行完成表示预测和仿真链路可执行。是否达到 PushT 目标单独由 `summary.json` 中的 `task_success` 表示；`contact_events` 统计物理子步的接触记录，不能视为独立推动次数。`final_executor_status` 是执行器退离后的状态，接触是否确认请看 `contact_confirmed`。
+
+本机环境版本和首次运行结果见 [LOCAL_RUN.md](LOCAL_RUN.md)。
+
+## 使用响应库从 flow 检索 contact
+
+原浏览器、无窗口和 pygame 入口均支持 `--backend lookup-multiscale`。它保留现有 `ShortFlowPlanner` 生成的参考 flow，联合检索64个接触位置与2/5/10/20px推距，并允许hold。每0.03秒检查是否超过95%覆盖率，命中后停止本轮推动。上游 flow 来自规划器；这一步没有接入独立的 flow 预测网络。
+
+```bash
+.venv/bin/python pusht_rhp_web.py --backend lookup-multiscale --port 8874 --seed 0
+.venv/bin/python pusht_rhp_headless.py --backend lookup-multiscale --seed 0 --replans 3
+```
+
+浏览器按 `P` 预览，`E` 按当前状态重新计算并推动，`A` 连续重规划。`--backend lookup`保留固定20px检索；`--backend rhp-contact`将原模型接触投影到相同合法候选，两者也采用相同的在线成功检测。
+
+[新版交互 demo](runs/pusht-multiscale-closed-loop-v1/demo.html)可切换全部10个初态及三组方法，并分别查看首次到达和真实制动、退离后的状态。多推距组10/10首次到达、9/10停止后保持；固定20px加在线停止为8/10与6/10。[完整结果、视频与复跑命令](Project/flow-contact-multiscale-results.md)。
+
+[旧版固定推距结果](Project/flow-contact-lookup-closed-loop-demo.md)只在整段推动结束后检查成功，其1/10不能等同于过程中首次到达率。
+
+本分支附带完整响应库、clean查询、结果摘要和独立HTML/video，可在克隆后直接运行检索或查看demo。闭环实验的大体积逐子步原始日志保留在采集机器；重新审计或生成媒体前需复跑至新目录，详见[发布文件与复现范围](Project/flow-contact-release.md)。
 
 ## 按键操作
 
@@ -136,10 +204,10 @@ python pusht_rhp_visualize.py \
 
 ### `ModuleNotFoundError: No module named 'pygame'`
 
-确认已经激活 `.venv-pusht`，然后重新执行依赖安装命令。
+确认已经激活 `.venv`，然后重新执行依赖安装命令。
 
 ```bash
-source .venv-pusht/bin/activate
+source .venv/bin/activate
 python -m pip install -r requirement_list.txt
 ```
 
@@ -153,7 +221,7 @@ third_party/Receding-Horizon-Pushing/RHP_OCP/checkpoints/model_100/checkpoint_ep
 
 ### `pygame.error` 或窗口无法打开
 
-程序需要图形桌面会话。通过 SSH 运行时需要配置 X11 forwarding，或者在本机桌面终端中运行。无窗口环境可以使用 `--help`、`--dry-run` 的导入检查或几何后端冒烟测试，但无法进行交互式可视化。
+交互入口需要图形桌面会话。通过 SSH 使用交互窗口时需要配置 X11 forwarding，或者在本机桌面终端中运行。无窗口服务器请使用 `pusht_rhp_headless.py` 自动执行并保存录屏。
 
 ### RHP 预测可以显示，但推动没有发生
 
