@@ -18,6 +18,7 @@ from typing import Any, Iterable
 import numpy as np
 import pygame
 import pymunk
+from gymnasium import spaces
 from gym_pusht.envs import PushTEnv
 
 
@@ -31,51 +32,277 @@ def rotation_2d(angle: float) -> np.ndarray:
     return np.array([[cosine, -sine], [sine, cosine]], dtype=np.float32)
 
 
-def _sample_polygon_boundary(vertices: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray]:
-    """Sample points and outward normals on a counter-clockwise polygon."""
+@dataclass
+class BoundaryFace:
+    """One counter-clockwise polygon edge in the object's local frame."""
 
+    index: int
+    start: np.ndarray
+    end: np.ndarray
+    length: float
+    arc_start: float
+    arc_end: float
+    tangent: np.ndarray
+    outward_normal: np.ndarray
+
+
+@dataclass
+class TeeContact:
+    """The active T-block face and a contact expressed in both frames."""
+
+    face: BoundaryFace
+    point_local: np.ndarray
+    normal_local: np.ndarray
+    tangent_local: np.ndarray
+    point_world: np.ndarray
+    normal_world: np.ndarray
+    tangent_world: np.ndarray
+    arc_length: float
+    distance: float
+    is_corner: bool
+    corner_index: int | None
+
+
+def tee_outline_local(scale: float = 30.0, length: float = 4.0) -> np.ndarray:
+    """Return the outer boundary induced by ``PushTEnv.add_tee``.
+
+    The gym environment creates a horizontal bar with dimensions
+    ``length * scale`` by ``scale`` and a vertical stem with width ``scale``.
+    The returned vertices are counter-clockwise and omit the internal seam
+    between the two Pymunk polygons.
+    """
+
+    half_bar = length * scale / 2.0
+    half_stem = scale / 2.0
+    bar_top = scale
+    stem_top = length * scale
+    return np.array(
+        [
+            [-half_bar, 0.0],
+            [half_bar, 0.0],
+            [half_bar, bar_top],
+            [half_stem, bar_top],
+            [half_stem, stem_top],
+            [-half_stem, stem_top],
+            [-half_stem, bar_top],
+            [-half_bar, bar_top],
+        ],
+        dtype=np.float32,
+    )
+
+
+def tee_center_of_gravity_local(
+    scale: float = 30.0,
+    length: float = 4.0,
+) -> np.ndarray:
+    """Return the COG convention used by ``PushTEnv.add_tee``.
+
+    ``add_tee`` assigns the body COG to the arithmetic mean of the two
+    rectangle shape COGs. This is distinct from the area-weighted centroid of
+    the union and is the convention used by the simulator body.
+    """
+
+    horizontal_bar_cog = np.array([0.0, scale / 2.0], dtype=np.float32)
+    vertical_stem_cog = np.array(
+        [0.0, (scale + length * scale) / 2.0],
+        dtype=np.float32,
+    )
+    return (horizontal_bar_cog + vertical_stem_cog) / 2.0
+
+
+def _boundary_faces(vertices: np.ndarray) -> list[BoundaryFace]:
     vertices = np.asarray(vertices, dtype=np.float32)
     next_vertices = np.roll(vertices, -1, axis=0)
     edges = next_vertices - vertices
     lengths = np.linalg.norm(edges, axis=1)
-    perimeter = float(lengths.sum())
+    if np.any(lengths <= 1e-8):
+        raise ValueError("Polygon boundary contains a zero-length edge")
+
+    cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
+    faces: list[BoundaryFace] = []
+    for index, (start, end, edge, length) in enumerate(
+        zip(vertices, next_vertices, edges, lengths)
+    ):
+        tangent = edge / length
+        faces.append(
+            BoundaryFace(
+                index=index,
+                start=start.copy(),
+                end=end.copy(),
+                length=float(length),
+                arc_start=float(cumulative[index]),
+                arc_end=float(cumulative[index + 1]),
+                tangent=tangent.astype(np.float32),
+                outward_normal=np.array(
+                    [tangent[1], -tangent[0]],
+                    dtype=np.float32,
+                ),
+            )
+        )
+    return faces
+
+
+def _sample_polygon_boundary(
+    vertices: np.ndarray,
+    count: int,
+    centroid: np.ndarray | None = None,
+    corner_tolerance: float = 1e-5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample points and outward normals on a counter-clockwise polygon."""
+
+    vertices = np.asarray(vertices, dtype=np.float32)
+    faces = _boundary_faces(vertices)
+    perimeter = float(faces[-1].arc_end)
     distances = np.arange(count, dtype=np.float32) * perimeter / count
 
     points = np.empty((count, 2), dtype=np.float32)
     normals = np.empty((count, 2), dtype=np.float32)
-    cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
 
     for index, distance in enumerate(distances):
-        edge_index = int(np.searchsorted(cumulative, distance, side="right") - 1)
-        edge_index = min(edge_index, len(edges) - 1)
-        local_distance = distance - cumulative[edge_index]
-        fraction = local_distance / lengths[edge_index]
-        points[index] = vertices[edge_index] + fraction * edges[edge_index]
+        face_index = int(
+            np.searchsorted(
+                np.array([face.arc_end for face in faces]),
+                distance,
+                side="right",
+            )
+        )
+        face_index = min(face_index, len(faces) - 1)
+        face = faces[face_index]
+        fraction = (distance - face.arc_start) / face.length
+        points[index] = face.start + fraction * face.tangent * face.length
+        normals[index] = face.outward_normal
 
-        edge = edges[edge_index] / lengths[edge_index]
-        normals[index] = np.array([edge[1], -edge[0]], dtype=np.float32)
+        if centroid is not None:
+            vertex_distances = np.linalg.norm(vertices - points[index], axis=1)
+            corner_index = int(np.argmin(vertex_distances))
+            if float(vertex_distances[corner_index]) <= corner_tolerance:
+                radial = vertices[corner_index] - np.asarray(centroid, dtype=np.float32)
+                radial_norm = float(np.linalg.norm(radial))
+                if radial_norm > 1e-8:
+                    normals[index] = radial / radial_norm
 
     return points, normals
 
 
-def tee_boundary_local(count: int = 64) -> tuple[np.ndarray, np.ndarray]:
+def tee_boundary_faces(
+    scale: float = 30.0,
+    length: float = 4.0,
+) -> list[BoundaryFace]:
+    """Return T-block edges with arc-length and local-frame geometry."""
+
+    return _boundary_faces(tee_outline_local(scale=scale, length=length))
+
+
+def active_tee_face(
+    contact_point_world: np.ndarray,
+    pose: np.ndarray,
+    corner_tolerance: float = 1.0,
+    approach_direction_world: np.ndarray | None = None,
+    scale: float = 30.0,
+    length: float = 4.0,
+) -> TeeContact:
+    """Classify a world contact point against the gym T-block boundary.
+
+    The closest boundary segment becomes the active face. At a corner, the
+    active edge is chosen deterministically, while the contact normal points
+    from the gym-defined T-block COG to the corner. An approach direction can
+    break the edge tie by choosing the incident edge whose outward normal is
+    most aligned with the direction from the object toward the pusher.
+    """
+
+    pose = np.asarray(pose, dtype=np.float32)
+    contact_point_world = np.asarray(contact_point_world, dtype=np.float32)
+    rotation = rotation_2d(float(pose[2]))
+    inverse_rotation = rotation.T
+    point_local = inverse_rotation @ (contact_point_world - pose[:2])
+    outline = tee_outline_local(scale=scale, length=length)
+    faces = tee_boundary_faces(scale=scale, length=length)
+    centroid = tee_center_of_gravity_local(scale=scale, length=length)
+
+    projections: list[tuple[float, BoundaryFace, np.ndarray, float]] = []
+    for face in faces:
+        offset = point_local - face.start
+        fraction = float(np.dot(offset, face.tangent) / face.length)
+        fraction = float(np.clip(fraction, 0.0, 1.0))
+        projection = face.start + fraction * face.tangent * face.length
+        distance = float(np.linalg.norm(point_local - projection))
+        arc_length = face.arc_start + fraction * face.length
+        projections.append((distance, face, projection, arc_length))
+
+    distance, face, projection, arc_length = min(projections, key=lambda item: item[0])
+    vertex_distances = np.linalg.norm(outline - point_local, axis=1)
+    corner_index = int(np.argmin(vertex_distances))
+    is_corner = float(vertex_distances[corner_index]) <= corner_tolerance
+
+    if is_corner:
+        incident_faces = [
+            faces[(corner_index - 1) % len(faces)],
+            faces[corner_index],
+        ]
+        if approach_direction_world is not None:
+            approach_local = inverse_rotation @ np.asarray(
+                approach_direction_world,
+                dtype=np.float32,
+            )
+            approach_norm = float(np.linalg.norm(approach_local))
+        else:
+            approach_local = np.zeros(2, dtype=np.float32)
+            approach_norm = 0.0
+
+        if approach_norm > 1e-8:
+            outward_from_pusher = -approach_local / approach_norm
+            face = max(
+                incident_faces,
+                key=lambda candidate: float(
+                    np.dot(candidate.outward_normal, outward_from_pusher)
+                ),
+            )
+        else:
+            face = min(incident_faces, key=lambda candidate: candidate.index)
+
+        projection = outline[corner_index].copy()
+        arc_length = face.arc_start if face.index == corner_index else face.arc_end
+        radial = projection - centroid
+        radial_norm = float(np.linalg.norm(radial))
+        normal_local = (
+            radial / radial_norm
+            if radial_norm > 1e-8
+            else face.outward_normal.copy()
+        )
+    else:
+        normal_local = face.outward_normal.copy()
+
+    point_world = rotation @ projection + pose[:2]
+    normal_world = rotation @ normal_local
+    tangent_world = rotation @ face.tangent
+    return TeeContact(
+        face=face,
+        point_local=projection.astype(np.float32),
+        normal_local=normal_local.astype(np.float32),
+        tangent_local=face.tangent.copy(),
+        point_world=point_world.astype(np.float32),
+        normal_world=normal_world.astype(np.float32),
+        tangent_world=tangent_world.astype(np.float32),
+        arc_length=float(arc_length),
+        distance=distance,
+        is_corner=is_corner,
+        corner_index=corner_index if is_corner else None,
+    )
+
+
+def tee_boundary_local(
+    count: int = 64,
+    scale: float = 30.0,
+    length: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray]:
     """Return material points and outward normals for gym-pusht's T block."""
 
-    # These dimensions match PushTEnv.add_tee(scale=30, length=4).
-    outline = np.array(
-        [
-            [-60.0, 0.0],
-            [60.0, 0.0],
-            [60.0, 30.0],
-            [15.0, 30.0],
-            [15.0, 120.0],
-            [-15.0, 120.0],
-            [-15.0, 30.0],
-            [-60.0, 30.0],
-        ],
-        dtype=np.float32,
+    outline = tee_outline_local(scale=scale, length=length)
+    return _sample_polygon_boundary(
+        outline,
+        count,
+        centroid=tee_center_of_gravity_local(scale=scale, length=length),
     )
-    return _sample_polygon_boundary(outline, count)
 
 
 def transform_boundary(
@@ -184,6 +411,8 @@ class BITStar2DPlanner:
         max_translation: float = 30.0,
         max_rotation: float = np.deg2rad(10.0),
         pixel_scale: float = 0.002,
+        world_size: float = 512.0,
+        include_walls: bool = True,
         max_batches: int = 20,
         samples_per_batch: int = 200,
     ) -> None:
@@ -208,6 +437,10 @@ class BITStar2DPlanner:
         self.pixel_scale = float(pixel_scale)
         if self.pixel_scale <= 0:
             raise ValueError("pixel_scale must be positive")
+        self.world_size = float(world_size)
+        if self.world_size <= 0:
+            raise ValueError("world_size must be positive")
+        self.include_walls = bool(include_walls)
         self.short_step = ShortFlowPlanner(
             max_translation=max_translation,
             max_rotation=max_rotation,
@@ -230,14 +463,26 @@ class BITStar2DPlanner:
         )
 
     def _wall_points(self) -> np.ndarray:
-        pixel_positions = np.linspace(5.0, 506.0, 252, dtype=np.float64)
-        top = np.column_stack((pixel_positions, np.full_like(pixel_positions, 5.0)))
-        bottom = np.column_stack(
-            (pixel_positions, np.full_like(pixel_positions, 506.0))
+        margin = min(5.0, self.world_size / 10.0)
+        pixel_positions = np.linspace(
+            margin,
+            self.world_size - margin,
+            max(2, int(round(self.world_size / 2.0))),
+            dtype=np.float64,
         )
-        left = np.column_stack((np.full_like(pixel_positions, 5.0), pixel_positions))
+        top = np.column_stack((pixel_positions, np.full_like(pixel_positions, margin)))
+        bottom = np.column_stack(
+            (
+                pixel_positions,
+                np.full_like(pixel_positions, self.world_size - margin),
+            )
+        )
+        left = np.column_stack((np.full_like(pixel_positions, margin), pixel_positions))
         right = np.column_stack(
-            (np.full_like(pixel_positions, 506.0), pixel_positions)
+            (
+                np.full_like(pixel_positions, self.world_size - margin),
+                pixel_positions,
+            )
         )
         wall_pixels = np.vstack((top, bottom, left, right))
         return np.column_stack(
@@ -254,11 +499,21 @@ class BITStar2DPlanner:
                 np.zeros(len(self.local_points), dtype=np.float64),
             )
         )
+        if self.include_walls:
+            obstacle_points = self._wall_points()
+            margin = min(5.0, self.world_size / 10.0)
+            bounds = (
+                margin * self.pixel_scale,
+                (self.world_size - margin) * self.pixel_scale,
+            )
+        else:
+            obstacle_points = np.empty((0, 3), dtype=np.float64)
+            bounds = (0.0, self.world_size * self.pixel_scale)
         return {
             "object_points": local_points_m,
-            "all_obstacle_points": self._wall_points(),
-            "map_x_bounds": (5.0 * self.pixel_scale, 506.0 * self.pixel_scale),
-            "map_y_bounds": (5.0 * self.pixel_scale, 506.0 * self.pixel_scale),
+            "all_obstacle_points": obstacle_points,
+            "map_x_bounds": bounds,
+            "map_y_bounds": bounds,
             "map_theta_bound": (-np.pi, np.pi),
             "point_inflation": 0.004,
         }
@@ -360,8 +615,8 @@ class PusherTransitPlanner:
     def _grid_geometry(self) -> tuple[float, float, int, int]:
         radius = float(next(iter(self.env.agent.shapes)).radius)
         clearance = radius + self.safety_margin
-        minimum = 5.0 + clearance
-        maximum = 506.0 - clearance
+        minimum = clearance
+        maximum = self.env.world_size - clearance
         columns = int(np.floor((maximum - minimum) / self.grid_resolution)) + 1
         return minimum, maximum, columns, columns
 
@@ -490,7 +745,7 @@ class PusherTransitPlanner:
         cells.reverse()
 
         path = [np.asarray(start, dtype=np.float32)]
-        path.extend(self._cell_point(cell, minimum) for cell in cells[1:-1])
+        path.extend(self._cell_point(cell, minimum) for cell in cells)
         path.append(np.asarray(goal, dtype=np.float32))
         path_array = np.asarray(path, dtype=np.float32)
         for segment_start, segment_end in zip(path_array[:-1], path_array[1:]):
@@ -512,15 +767,75 @@ class ContactEvent:
 class PushTContactEnv(PushTEnv):
     """PushTEnv with block-pusher contact and trajectory logging."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        world_size: float = 512.0,
+        remove_walls: bool = False,
+        goal_pose: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.world_size = float(world_size)
+        if self.world_size <= 0:
+            raise ValueError("world_size must be positive")
+        self.remove_walls = bool(remove_walls)
+        self._configured_goal_pose = (
+            None
+            if goal_pose is None
+            else np.asarray(goal_pose, dtype=np.float32).copy()
+        )
         self.contact_events: list[ContactEvent] = []
         self.state_history: list[np.ndarray] = []
         self.action_history: list[np.ndarray] = []
         self._active_step = 0
         super().__init__(*args, **kwargs)
+        self.action_space = spaces.Box(
+            low=np.zeros(2, dtype=np.float32),
+            high=np.full(2, self.world_size, dtype=np.float32),
+            dtype=np.float32,
+        )
+        if self.obs_type == "state":
+            self.observation_space = spaces.Box(
+                low=np.array([0.0, 0.0, 0.0, 0.0, 0.0]),
+                high=np.array(
+                    [
+                        self.world_size,
+                        self.world_size,
+                        self.world_size,
+                        self.world_size,
+                        2.0 * np.pi,
+                    ]
+                ),
+                dtype=np.float64,
+            )
+        elif self.obs_type == "environment_state_agent_pos":
+            self.observation_space = spaces.Dict(
+                {
+                    "environment_state": spaces.Box(
+                        low=np.zeros(16),
+                        high=np.full(16, self.world_size),
+                        dtype=np.float64,
+                    ),
+                    "agent_pos": spaces.Box(
+                        low=np.zeros(2),
+                        high=np.full(2, self.world_size),
+                        dtype=np.float64,
+                    ),
+                }
+            )
 
     def _setup(self) -> None:
         super()._setup()
+        if self.remove_walls:
+            static_shapes = [
+                shape
+                for shape in self.space.shapes
+                if shape.body is self.space.static_body
+            ]
+            if static_shapes:
+                self.space.remove(*static_shapes)
+        if self._configured_goal_pose is not None:
+            self.goal_pose = self._configured_goal_pose.copy()
         self.contact_events = []
         self.state_history = []
         self.action_history = []
