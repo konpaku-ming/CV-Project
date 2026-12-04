@@ -19,6 +19,7 @@ __pycache__/
 **/build/
 *.egg-info/
 *.egg
+outputs/
 
 # Nested upstream repository metadata
 **/.git/

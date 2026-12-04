@@ -154,6 +154,61 @@ python pusht_rhp_visualize.py --backend geometry
 python pusht_rhp_visualize.py --dry-run
 ```
 
+运行 Feedback Pusher-Slider physics baseline。该实验使用无墙的 1024 像素工作空间、PushT oracle state 和 Family-of-Modes MPC。
+
+```bash
+python feedback_pusht_baseline.py \
+  --episodes 1 \
+  --seed 0 \
+  --max-steps 200 \
+  --max-replans 30 \
+  --steps-per-flow 40 \
+  --flow-step 30 \
+  --flow-angle-deg 10
+```
+
+将短步 Flow planner 切换为 RHP 仓库中的 BIT* object planner。baseline 使用 1024 像素无墙空间，因此 BIT* 适配也关闭固定墙点云。
+
+```bash
+python feedback_pusht_baseline.py \
+  --flow-planner bitstar \
+  --rhp-root third_party/Receding-Horizon-Pushing
+```
+
+Feedback baseline 支持实时 pygame 窗口和 MP4 导出。画面会显示最终目标、当前短 Flow 目标、推动器转移路径、预测接触点、实际接触点、推动器目标位置和 coverage。窗口中按 `Space` 可以暂停或继续，按 `Esc` 停止当前 rollout。
+
+只导出视频可以在无桌面窗口的环境运行。
+
+```bash
+python feedback_pusht_baseline.py \
+  --flow-planner bitstar \
+  --rhp-root third_party/Receding-Horizon-Pushing \
+  --episodes 1 \
+  --seed 0 \
+  --max-steps 200 \
+  --max-replans 30 \
+  --steps-per-flow 40 \
+  --video outputs/feedback_pusht_seed0.mp4
+```
+
+同时打开窗口并导出视频可以加入 `--render`。
+
+```bash
+python feedback_pusht_baseline.py \
+  --flow-planner bitstar \
+  --rhp-root third_party/Receding-Horizon-Pushing \
+  --episodes 1 --seed 0 --max-steps 200 --max-replans 30 \
+  --steps-per-flow 40 \
+  --render --video outputs/feedback_pusht_seed0.mp4
+```
+
+`--video-fps` 默认为 10，与 gym 的控制频率一致。视频画布使用当前 baseline 的 1024 像素工作空间。
+`--steps-per-flow` 默认为 40。它限制单个短 Flow 的 MPC action 数量，`--max-steps` 仍限制整个 episode 的 action 数量。
+
+Feedback baseline 的接触选择器会遍历 T 块 8 条边，每条边采样 5 个候选点，先用 motion-cone 短时 SE(2) 评分筛选，再用完整 Feedback MPC 和推动器转移路径检查确定最终接触点。
+候选 shortlist 会保持不同 face 的多样性，避免同一条边的多个采样点占满完整 MPC 评估名额。
+shortlist 同时强制保留内法向最匹配目标平移方向的候选，避免 motion-cone 快速评分偏好切向滑动时排除正确的推动边。
+
 同时显示官方 RHP 和几何后端的预测结果。
 
 ```bash
@@ -221,7 +276,7 @@ third_party/Receding-Horizon-Pushing/RHP_OCP/checkpoints/model_100/checkpoint_ep
 
 ### `pygame.error` 或窗口无法打开
 
-交互入口需要图形桌面会话。通过 SSH 使用交互窗口时需要配置 X11 forwarding，或者在本机桌面终端中运行。无窗口服务器请使用 `pusht_rhp_headless.py` 自动执行并保存录屏。
+交互式窗口需要图形桌面会话。通过 SSH 使用交互窗口时需要配置 X11 forwarding，或者在本机桌面终端中运行。无窗口服务器可使用 `pusht_rhp_headless.py` 自动执行并保存录屏；Feedback 基线也可使用其 `--video` 参数导出 MP4。`--help`、`--dry-run` 和几何后端可用于导入检查或冒烟测试。
 
 ### RHP 预测可以显示，但推动没有发生
 
